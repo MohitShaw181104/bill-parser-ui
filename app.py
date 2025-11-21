@@ -12,6 +12,7 @@ from utils.gemini_service import GeminiService
 from utils.excel_generator import ExcelGenerator
 from utils.document_analyzer import DocumentAnalyzer, DocumentType
 from utils.text_processor import TextProcessor
+from utils.image_processor import ImageProcessor
 
 # Load environment variables
 load_dotenv()
@@ -150,15 +151,13 @@ def process_document_image(uploaded_file, document_type="auto", auto_detect=True
         with st.spinner(f"🔄 Parsing {detected_type.replace('_', ' ')} with OCR Model..."):
             document_data = gemini_service.parse_document(tmp_path, detected_type)
         
-        # Add metadata
+        # Add metadata - keep original image path for digital image generation
         document_data['processed_at'] = datetime.now().isoformat()
         document_data['source_type'] = detected_type
+        document_data['original_image_path'] = tmp_path
         
         # Store parsed document
         st.session_state.parsed_documents.append(document_data)
-        
-        # Clean up
-        os.unlink(tmp_path)
         
         return document_data
         
@@ -168,24 +167,24 @@ def process_document_image(uploaded_file, document_type="auto", auto_detect=True
 
 
 def generate_excel_download(document_data):
-    """Generate Excel file from document data and return download button"""
+    """Generate Excel file from document data - ONLY for tables"""
     try:
         doc_type = document_data.get('source_type', 'document')
         
-        # Only generate Excel for bills and old documents
-        if doc_type not in ['bill_invoice', 'old_document']:
+        # Only generate Excel for handwritten_table documents
+        if doc_type != 'handwritten_table':
             return None, None
         
         excel_gen = ExcelGenerator()
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        filename = f"{doc_type}_{timestamp}.xlsx"
+        filename = f"table_{timestamp}.xlsx"
         
         # Create temporary file
         with tempfile.NamedTemporaryFile(delete=False, suffix='.xlsx') as tmp:
             tmp_path = tmp.name
         
         # Generate Excel
-        if excel_gen.create_document_excel(document_data, tmp_path, doc_type):
+        if excel_gen.create_table_excel(document_data, tmp_path):
             with open(tmp_path, 'rb') as f:
                 excel_data = f.read()
             
@@ -199,6 +198,96 @@ def generate_excel_download(document_data):
     except Exception as e:
         st.error(f"Error generating Excel: {str(e)}")
         return None, None
+
+
+def generate_reconstructed_text_image(document_data, image_format='PNG'):
+    """Generate reconstructed text image on white background"""
+    try:
+        processor = ImageProcessor()
+        
+        # Generate reconstructed text image
+        reconstructed_image = processor.generate_reconstructed_text_image(document_data)
+        
+        # Get image bytes
+        image_bytes = processor.get_image_bytes(reconstructed_image, image_format)
+        
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        filename = f"reconstructed_text_{timestamp}.{image_format.lower()}"
+        
+        return image_bytes, filename
+        
+    except Exception as e:
+        st.error(f"Error generating reconstructed text image: {str(e)}")
+        return None, None
+
+
+def generate_reconstructed_table_image(document_data, image_format='PNG'):
+    """Generate reconstructed table image on white background"""
+    try:
+        processor = ImageProcessor()
+        
+        # Generate reconstructed table image
+        reconstructed_image = processor.generate_reconstructed_table_image(document_data)
+        
+        # Get image bytes
+        image_bytes = processor.get_image_bytes(reconstructed_image, image_format)
+        
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        filename = f"reconstructed_table_{timestamp}.{image_format.lower()}"
+        
+        return image_bytes, filename
+        
+    except Exception as e:
+        st.error(f"Error generating reconstructed table image: {str(e)}")
+        return None, None
+
+
+def generate_digital_image(document_data, original_image_path, doc_type, image_format='PNG'):
+    """Generate digital image from recognized document data"""
+    try:
+        processor = ImageProcessor()
+        
+        # Generate digital image with overlaid recognized data
+        digital_image, description = processor.generate_digital_image(
+            original_image_path,
+            document_data,
+            doc_type,
+            include_annotations=True
+        )
+        
+        # Get image bytes in requested format
+        image_bytes = processor.get_image_bytes(digital_image, image_format)
+        
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        filename = f"digital_{doc_type}_{timestamp}.{image_format.lower()}"
+        
+        return image_bytes, filename, description
+        
+    except Exception as e:
+        st.error(f"Error generating digital image: {str(e)}")
+        return None, None, None
+
+
+def generate_csv_from_table(document_data):
+    """Generate CSV from table data"""
+    try:
+        processor = ImageProcessor()
+        csv_data = processor.generate_table_csv(document_data)
+        
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        filename = f"table_{timestamp}.csv"
+        
+        return csv_data.encode(), filename
+        
+    except Exception as e:
+        st.error(f"Error generating CSV: {str(e)}")
+        return None, None
+
+
+def get_supported_formats(doc_type):
+    """Get supported export formats for document type"""
+    processor = ImageProcessor()
+    return processor.get_supported_formats(doc_type)
 
 
 def display_bill_data(bill_data):
@@ -576,76 +665,265 @@ def main():
         
         selected_document = st.session_state.parsed_documents[selected_doc_idx]
         doc_type = selected_document.get('source_type', 'bill_invoice')
+        original_image_path = selected_document.get('original_image_path')
         
-        # Create columns for download buttons at top level
-        dl_col1, dl_col2 = st.columns(2)
+        # Get supported formats for this document type
+        supported_formats = get_supported_formats(doc_type)
         
-        # Download options based on document type
-        with dl_col1:
-            if doc_type in ['bill_invoice', 'old_document']:
+        # Format selection
+        st.markdown("**Select Download Format:**")
+        format_cols = st.columns(min(len(supported_formats), 4))
+        selected_format = None
+        
+        for idx, fmt in enumerate(supported_formats):
+            with format_cols[idx % len(format_cols)]:
+                if st.button(fmt, key=f"fmt_{idx}", use_container_width=True):
+                    selected_format = fmt
+        
+        if selected_format:
+            st.write(f"📥 Generating download for format: **{selected_format}**")
+            
+            # Handle different formats
+            if selected_format == 'XLSX':
+                # Excel only for tables
                 excel_data, filename = generate_excel_download(selected_document)
                 if excel_data:
                     st.download_button(
-                        label="📥 Download as Excel",
+                        label=f"⬇️ Download as {selected_format}",
                         data=excel_data,
                         file_name=filename,
                         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                         use_container_width=True
                     )
-            elif doc_type == 'handwritten_paragraph':
-                text_content = selected_document.get('raw_text', '')
-                if text_content:
-                    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-                    filename = f"paragraph_{timestamp}.txt"
+            
+            elif selected_format == 'CSV':
+                # CSV only for tables
+                csv_data, filename = generate_csv_from_table(selected_document)
+                if csv_data:
                     st.download_button(
-                        label="📥 Download as Text",
-                        data=text_content.encode(),
+                        label=f"⬇️ Download as {selected_format}",
+                        data=csv_data,
                         file_name=filename,
-                        mime="text/plain",
+                        mime="text/csv",
                         use_container_width=True
                     )
-            elif doc_type in ['handwritten_table', 'handwritten_notes']:
-                # For tables and notes, export as JSON
+            
+            elif selected_format == 'TXT':
+                # Text export
+                if doc_type == 'handwritten_paragraph':
+                    text_content = selected_document.get('raw_text', '')
+                    if text_content:
+                        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+                        filename = f"text_{timestamp}.txt"
+                        st.download_button(
+                            label=f"⬇️ Download as {selected_format}",
+                            data=text_content.encode(),
+                            file_name=filename,
+                            mime="text/plain",
+                            use_container_width=True
+                        )
+                elif doc_type == 'handwritten_notes':
+                    text_content = selected_document.get('extracted_text', '')
+                    if text_content:
+                        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+                        filename = f"notes_{timestamp}.txt"
+                        st.download_button(
+                            label=f"⬇️ Download as {selected_format}",
+                            data=text_content.encode(),
+                            file_name=filename,
+                            mime="text/plain",
+                            use_container_width=True
+                        )
+            
+            elif selected_format == 'JSON':
+                # JSON export for notes only
                 import json
                 timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-                filename = f"{doc_type}_{timestamp}.json"
-                json_data = json.dumps(selected_document, indent=2)
+                filename = f"document_{timestamp}.json"
+                
+                # Create a copy without the image path for cleaner JSON
+                doc_for_export = {k: v for k, v in selected_document.items() if k != 'original_image_path'}
+                json_data = json.dumps(doc_for_export, indent=2)
+                
                 st.download_button(
-                    label="📥 Download as JSON",
+                    label=f"⬇️ Download as {selected_format}",
                     data=json_data.encode(),
                     file_name=filename,
                     mime="application/json",
                     use_container_width=True
                 )
-        
-        with dl_col2:
-            if len(st.session_state.parsed_documents) > 1:
-                # Check if any bills exist for batch export
-                has_bills = any(doc.get('source_type') == 'bill_invoice' for doc in st.session_state.parsed_documents)
-                if has_bills:
-                    try:
-                        excel_gen = ExcelGenerator()
-                        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-                        filename = f"documents_summary_{timestamp}.xlsx"
-                        
-                        with tempfile.NamedTemporaryFile(delete=False, suffix='.xlsx') as tmp:
-                            tmp_path = tmp.name
-                        
-                        # Filter only bills for summary
-                        bills_only = [doc for doc in st.session_state.parsed_documents if doc.get('source_type') == 'bill_invoice']
-                        if excel_gen.create_summary_excel(bills_only, tmp_path):
-                            with open(tmp_path, 'rb') as f:
-                                excel_data = f.read()
+            
+            elif selected_format in ['PNG', 'JPG', 'BMP', 'GIF']:
+                # Digital image generation (not for tables)
+                if doc_type != 'handwritten_table':
+                    if original_image_path:
+                        with st.spinner(f"✨ Generating digital {selected_format} image with recognized data..."):
+                            image_bytes, filename, description = generate_digital_image(
+                                selected_document,
+                                original_image_path,
+                                doc_type,
+                                selected_format
+                            )
                             
-                            os.unlink(tmp_path)
-                            
+                            if image_bytes:
+                                # Determine MIME type
+                                mime_types = {
+                                    'PNG': 'image/png',
+                                    'JPG': 'image/jpeg',
+                                    'BMP': 'image/bmp',
+                                    'GIF': 'image/gif'
+                                }
+                                
+                                st.success(f"✅ Digital image generated: {description}")
+                                st.download_button(
+                                    label=f"⬇️ Download as {selected_format}",
+                                    data=image_bytes,
+                                    file_name=filename,
+                                    mime=mime_types.get(selected_format, 'image/png'),
+                                    use_container_width=True
+                                )
+                    else:
+                        st.error("Original image not available for digital image generation")
+            
+            elif selected_format == 'TEXT_IMAGE':
+                # Reconstructed text image on white background (for paragraphs and notes)
+                if doc_type in ['handwritten_paragraph', 'handwritten_notes']:
+                    with st.spinner("✨ Generating reconstructed text image on white background..."):
+                        image_bytes, filename = generate_reconstructed_text_image(selected_document, 'PNG')
+                        
+                        if image_bytes:
+                            st.success("✅ Reconstructed text image generated with white background")
                             st.download_button(
-                                label="📥 Download All Bills",
-                                data=excel_data,
+                                label="⬇️ Download Reconstructed Image",
+                                data=image_bytes,
                                 file_name=filename,
-                                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                                mime="image/png",
                                 use_container_width=True
                             )
+                            
+                            # Show preview
+                            with st.expander("👁️ Preview Reconstructed Image"):
+                                st.image(image_bytes, caption="Reconstructed Text Image", use_column_width=True)
+                else:
+                    st.error("TEXT_IMAGE format is only available for paragraph and notes documents")
+            
+            elif selected_format == 'TABLE_IMAGE':
+                # Reconstructed table image on white background (for tables only)
+                if doc_type == 'handwritten_table':
+                    with st.spinner("✨ Generating reconstructed table image on white background..."):
+                        image_bytes, filename = generate_reconstructed_table_image(selected_document, 'PNG')
+                        
+                        if image_bytes:
+                            st.success("✅ Reconstructed table image generated with white background")
+                            st.download_button(
+                                label="⬇️ Download Reconstructed Image",
+                                data=image_bytes,
+                                file_name=filename,
+                                mime="image/png",
+                                use_container_width=True
+                            )
+                            
+                            # Show preview
+                            with st.expander("👁️ Preview Reconstructed Image"):
+                                st.image(image_bytes, caption="Reconstructed Table Image", use_column_width=True)
+                else:
+                    st.error("TABLE_IMAGE format is only available for table documents")
+            
+            elif selected_format == 'PDF':
+                st.info("📄 PDF export coming soon! For now, use the image or other formats.")
+        
+        st.divider()
+        
+        # Batch export option
+        if len(st.session_state.parsed_documents) > 1:
+            st.markdown("**Batch Export:**")
+            
+            # Check if any tables exist for batch table export
+            has_tables = any(doc.get('source_type') == 'handwritten_table' for doc in st.session_state.parsed_documents)
+            
+            batch_col1, batch_col2 = st.columns(2)
+            
+            with batch_col1:
+                if has_tables:
+                    if st.button("📊 Export All Tables as XLSX", use_container_width=True):
+                        try:
+                            from openpyxl import Workbook
+                            from openpyxl.styles import Font, PatternFill, Alignment
+                            
+                            wb = Workbook()
+                            wb.remove(wb.active)  # Remove default sheet
+                            
+                            excel_gen = ExcelGenerator()
+                            table_count = 0
+                            
+                            for idx, doc in enumerate(st.session_state.parsed_documents):
+                                if doc.get('source_type') == 'handwritten_table':
+                                    table_count += 1
+                                    ws = wb.create_sheet(f"Table {table_count}")
+                                    
+                                    headers = doc.get('headers', [])
+                                    rows = doc.get('rows', [])
+                                    
+                                    # Add headers
+                                    if headers:
+                                        for col, header in enumerate(headers, 1):
+                                            cell = ws.cell(row=1, column=col)
+                                            cell.value = header
+                                            cell.font = Font(bold=True, color="FFFFFF")
+                                            cell.fill = PatternFill(start_color="4472C4", end_color="4472C4", fill_type="solid")
+                                    
+                                    # Add data rows
+                                    for row_idx, row in enumerate(rows, 2):
+                                        for col_idx, value in enumerate(row, 1):
+                                            ws.cell(row=row_idx, column=col_idx).value = value
+                            
+                            if table_count > 0:
+                                timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+                                filename = f"all_tables_{timestamp}.xlsx"
+                                
+                                with tempfile.NamedTemporaryFile(delete=False, suffix='.xlsx') as tmp:
+                                    tmp_path = tmp.name
+                                
+                                wb.save(tmp_path)
+                                
+                                with open(tmp_path, 'rb') as f:
+                                    excel_data = f.read()
+                                
+                                os.unlink(tmp_path)
+                                
+                                st.download_button(
+                                    label="⬇️ Download All Tables",
+                                    data=excel_data,
+                                    file_name=filename,
+                                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                                    use_container_width=True
+                                )
+                                st.success(f"✅ {table_count} table(s) exported")
+                        except Exception as e:
+                            st.error(f"Error: {str(e)}")
+            
+            with batch_col2:
+                if st.button("📋 Export All as JSON", use_container_width=True):
+                    try:
+                        import json
+                        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+                        filename = f"all_documents_{timestamp}.json"
+                        
+                        all_docs = []
+                        for doc in st.session_state.parsed_documents:
+                            doc_copy = {k: v for k, v in doc.items() if k != 'original_image_path'}
+                            all_docs.append(doc_copy)
+                        
+                        json_data = json.dumps(all_docs, indent=2)
+                        
+                        st.download_button(
+                            label="⬇️ Download All",
+                            data=json_data.encode(),
+                            file_name=filename,
+                            mime="application/json",
+                            use_container_width=True
+                        )
+                        st.success("✅ All documents exported")
                     except Exception as e:
                         st.error(f"Error: {str(e)}")
     
